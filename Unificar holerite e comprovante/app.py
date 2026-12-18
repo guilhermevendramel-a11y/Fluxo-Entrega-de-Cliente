@@ -7,9 +7,12 @@ import unicodedata
 import uuid
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-from flask import Flask, render_template, request, send_file
+from flask import Flask, jsonify, render_template, request, send_file
+from werkzeug.exceptions import RequestEntityTooLarge
 from PyPDF2 import PdfMerger, PdfReader, PdfWriter
 from werkzeug.utils import secure_filename
 
@@ -40,7 +43,74 @@ EQUIVALENCIAS = {
 }
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024
+
+
+def tab_por_rota(rota: str) -> str:
+    if rota.startswith("/staging/"):
+        referencia = request.referrer or ""
+        try:
+            tab = parse_qs(urlparse(referencia).query).get("tab", [])
+            if tab:
+                return tab[0]
+        except Exception:
+            pass
+    return {
+        "/unificar": "unificar",
+        "/extrair-nomes": "extrair",
+        "/separar-cartao-ponto": "cartao-ponto",
+        "/separar-folha": "folha",
+        "/comparar-competencias": "comparar-competencias",
+    }.get(rota, "unificar")
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def tratar_arquivo_grande(exc):
+    tab = tab_por_rota(request.path)
+    mensagens = {
+        "unificar": "O upload ficou muito grande para processar de uma vez. Tente dividir os PDFs em lotes menores.",
+        "extrair": "O upload ficou muito grande para processar de uma vez. Tente enviar menos PDFs por vez.",
+        "cartao-ponto": "O upload ficou muito grande para processar de uma vez. Tente enviar menos PDFs por vez.",
+        "folha": "O PDF enviado está grande demais para esta requisição. Tente um arquivo menor ou compactado.",
+        "comparar-competencias": "Os dois PDFs juntos excederam o limite do upload. Tente comparar arquivos menores.",
+    }
+    erro_keys = {
+        "unificar": "erro",
+        "extrair": "erro_extrair",
+        "cartao-ponto": "erro_cartao_ponto",
+        "folha": "erro_folha",
+        "comparar-competencias": "erro_comparacao",
+    }
+    contexto = {"active_tab": tab, erro_keys.get(tab, "erro"): mensagens.get(tab, "O arquivo enviado excede o limite permitido.")}
+    return render_template("index.html", **contexto), exc.code
+
+
+def caminho_job(job_id: str) -> Path:
+    return WORK_DIR / secure_filename(job_id)
+
+
+def pasta_entrada_job(job_id: str) -> Path:
+    return caminho_job(job_id) / "entrada"
+
+
+def listar_pdfs_estagiados(job_id: str, subpasta: str | None = None) -> list[Path]:
+    base = pasta_entrada_job(job_id)
+    if subpasta:
+        base = base / secure_filename(subpasta)
+    if not base.exists():
+        return []
+    return sorted(caminho for caminho in base.rglob("*.pdf") if caminho.is_file())
+
+
+@app.post("/staging/<job_id>/<bucket>")
+def staging_upload(job_id: str, bucket: str):
+    arquivos = request.files.getlist(bucket)
+    if not arquivos:
+        return jsonify({"ok": False, "error": "Nenhum arquivo recebido."}), 400
+
+    pasta_destino = pasta_entrada_job(job_id) / secure_filename(bucket)
+    salvos = salvar_uploads(arquivos, pasta_destino)
+    return jsonify({"ok": True, "saved": len(salvos)})
 
 
 @dataclass
@@ -320,27 +390,71 @@ def extrair_paginas_por_nomes(arquivos_pdf: list[Path], nomes: list[str], pasta_
     extraidos = []
     erros = []
     paginas = []
+    paginas_por_nome = {}
 
     for pdf_path in arquivos_pdf:
         try:
-            with pdf_path.open("rb") as file:
-                reader = PdfReader(file)
-                for idx, page in enumerate(reader.pages, start=1):
-                    texto = page.extract_text() or ""
-                    nome_extraido = extrair_nome_creditado_pagina(texto)
-                    paginas.append((pdf_path, idx, nome_extraido, texto))
+            for idx, texto in extrair_paginas_pdf_com_fallback(pdf_path, prefer_fitz=True):
+                nome_extraido = extrair_nome_creditado_pagina(texto)
+                paginas.append((pdf_path, idx, nome_extraido, texto))
+                if nome_extraido:
+                    chave_nome = " ".join(tokens_nome(nome_extraido))
+                    if chave_nome:
+                        paginas_por_nome.setdefault(chave_nome, []).append((pdf_path, idx, nome_extraido))
         except Exception as exc:
             erros.append(f"{pdf_path.name}: {exc}")
 
-    # Etapa 1: calcula scores de todos x todos (maxima extracao).
+    usadas = set()
+    match = {}
+
+    # Etapa 1: pega correspondencias exatas pelo nome extraido da pagina.
+    for i, nome in enumerate(nomes_originais):
+        chave_nome = " ".join(tokens_nome(nome))
+        for pdf_path, idx, nome_pag in paginas_por_nome.get(chave_nome, []):
+            chave_pagina = (str(pdf_path), idx)
+            if chave_pagina in usadas:
+                continue
+            match[i] = (100.0, pdf_path, idx, nome_pag)
+            usadas.add(chave_pagina)
+            break
+
+    # Etapa 2: corresponde nomes proximos usando os nomes extraidos unicos.
+    chaves_candidatas = list(paginas_por_nome.keys())
+    if chaves_candidatas:
+        for i, nome in enumerate(nomes_originais):
+            if i in match:
+                continue
+
+            melhor_chave = ""
+            melhor_score = 0.0
+            for chave_candidata in chaves_candidatas:
+                score = score_nome_cache(nome, chave_candidata)
+                if score > melhor_score:
+                    melhor_score = score
+                    melhor_chave = chave_candidata
+
+            if not melhor_chave or melhor_score < 68:
+                continue
+
+            for pdf_path, idx, nome_pag in paginas_por_nome.get(melhor_chave, []):
+                chave_pagina = (str(pdf_path), idx)
+                if chave_pagina in usadas:
+                    continue
+                match[i] = (max(melhor_score, 68.0), pdf_path, idx, nome_pag)
+                usadas.add(chave_pagina)
+                break
+
+    # Etapa 3: calcula scores de todos x todos apenas para os nomes ainda faltantes.
     candidatos = []
     tops = {}
     for i, nome in enumerate(nomes_originais):
+        if i in match:
+            continue
         local = []
         for pdf_path, idx, nome_pag, _ in paginas:
             if not nome_pag:
                 continue
-            sc = score_nome(nome, nome_pag)
+            sc = score_nome_cache(nome, nome_pag)
             if sc > 0:
                 local.append((sc, pdf_path, idx, nome_pag))
                 if sc >= 68:
@@ -348,18 +462,16 @@ def extrair_paginas_por_nomes(arquivos_pdf: list[Path], nomes: list[str], pasta_
         local.sort(key=lambda x: x[0], reverse=True)
         tops[i] = local[:5]
 
-    # Etapa 2: resolve duplicidade por maior score.
+    # Etapa 4: resolve duplicidade por maior score.
     candidatos.sort(key=lambda x: (-x[0], x[1], x[3]))
-    usados = set()
-    match = {}
     for sc, i, pdf_path, idx, nome_pag in candidatos:
         chave = (str(pdf_path), idx)
-        if i in match or chave in usados:
+        if i in match or chave in usadas:
             continue
         match[i] = (sc, pdf_path, idx, nome_pag)
-        usados.add(chave)
+        usadas.add(chave)
 
-    # Etapa 3: rescue para faltantes.
+    # Etapa 5: rescue para faltantes.
     for i, nome in enumerate(nomes_originais):
         if i in match:
             continue
@@ -401,6 +513,59 @@ def ler_nomes_lista(texto: str) -> list[str]:
     return [linha.strip() for linha in (texto or "").splitlines() if linha.strip()]
 
 
+def chave_nome_arquivo_cartao_ponto(caminho: Path) -> str:
+    nome = remover_acentos(caminho.stem).upper()
+    nome = re.sub(r"[_\-.,;()[\]{}]+", " ", nome)
+    nome = re.sub(r"\s+\d+$", "", nome)
+    nome = re.sub(r"^\d+\s*[-_.]?\s*", "", nome)
+    nome = re.sub(r"\bCARTAO\s+(?:DE\s+)?PONTO\b", " ", nome)
+    return " ".join(tokens_nome(nome))
+
+
+def extrair_pdfs_cartao_ponto_por_nome(arquivos_pdf: list[Path], nomes: list[str], pasta_saida: Path) -> dict:
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+    nomes_originais = [nome.strip() for nome in nomes if nome.strip()]
+    arquivos_por_nome = {}
+    for caminho in arquivos_pdf:
+        chave = chave_nome_arquivo_cartao_ponto(caminho)
+        if chave:
+            arquivos_por_nome.setdefault(chave, []).append(caminho)
+
+    encontrados = set()
+    extraidos = []
+    faltantes = []
+    ambiguos = []
+    erros = []
+
+    for nome in nomes_originais:
+        chave_nome = " ".join(tokens_nome(nome))
+        candidatos = arquivos_por_nome.get(chave_nome, [])
+        if not candidatos:
+            faltantes.append(nome)
+            continue
+        if len(candidatos) > 1:
+            ambiguos.append({"nome": nome, "arquivos": [caminho.name for caminho in candidatos]})
+            continue
+
+        caminho = candidatos[0]
+        try:
+            nome_saida = secure_filename(nome) or uuid.uuid4().hex
+            destino = caminho_unico(pasta_saida / f"{nome_saida}.pdf")
+            shutil.copyfile(caminho, destino)
+            extraidos.append(destino.name)
+            encontrados.add(nome)
+        except OSError as exc:
+            erros.append(f"{caminho.name}: {exc}")
+
+    return {
+        "encontrados": sorted(encontrados),
+        "extraidos": extraidos,
+        "faltantes": faltantes,
+        "ambiguos": ambiguos,
+        "erros": erros,
+    }
+
+
 def score_nome_em_texto(nome: str, texto: str) -> float:
     nome_tokens = tokens_nome(nome)
     texto_tokens = tokens_nome(texto)
@@ -429,6 +594,49 @@ def score_nome_em_texto(nome: str, texto: str) -> float:
     return round(70.0 + (30.0 * cobertura), 2)
 
 
+@lru_cache(maxsize=200000)
+def score_nome_cache(nome_oficial: str, nome_banco: str) -> float:
+    return score_nome(nome_oficial, nome_banco)
+
+
+def extrair_paginas_pdf_com_fallback(pdf_path: Path, prefer_fitz: bool = False) -> list[tuple[int, str]]:
+    def ler_pymupdf() -> list[tuple[int, str]]:
+        if fitz is None:
+            return []
+        try:
+            with fitz.open(str(pdf_path)) as doc:
+                return [(idx, pagina.get_text("text") or "") for idx, pagina in enumerate(doc, start=1)]
+        except Exception:
+            return []
+
+    def ler_pypdf2() -> list[tuple[int, str]]:
+        try:
+            with pdf_path.open("rb") as file:
+                reader = PdfReader(file)
+                return [(idx, page.extract_text() or "") for idx, page in enumerate(reader.pages, start=1)]
+        except Exception:
+            return []
+
+    if prefer_fitz:
+        paginas = ler_pymupdf()
+        if any(texto.strip() for _, texto in paginas):
+            return paginas
+
+        fallback = ler_pypdf2()
+        if any(texto.strip() for _, texto in fallback):
+            return fallback
+        return paginas or fallback
+
+    paginas = ler_pypdf2()
+    if any(texto.strip() for _, texto in paginas):
+        return paginas
+
+    fallback = ler_pymupdf()
+    if any(texto.strip() for _, texto in fallback):
+        return fallback
+    return paginas or fallback
+
+
 def extrair_paginas_por_nomes_texto(arquivos_pdf: list[Path], nomes: list[str], pasta_saida: Path) -> dict:
     pasta_saida.mkdir(parents=True, exist_ok=True)
     nomes_originais = [n.strip() for n in nomes if n.strip()]
@@ -436,33 +644,75 @@ def extrair_paginas_por_nomes_texto(arquivos_pdf: list[Path], nomes: list[str], 
     extraidos = []
     erros = []
     paginas = []
+    paginas_por_nome = {}
 
     for pdf_path in arquivos_pdf:
         try:
-            with pdf_path.open("rb") as file:
-                reader = PdfReader(file)
-                for idx, page in enumerate(reader.pages, start=1):
-                    texto = page.extract_text() or ""
-                    paginas.append((pdf_path, idx, texto))
+            for idx, texto in extrair_paginas_pdf_com_fallback(pdf_path, prefer_fitz=True):
+                nome_extraido = extrair_nome_creditado_pagina(texto)
+                if nome_extraido:
+                    chave_nome = " ".join(tokens_nome(nome_extraido))
+                    if chave_nome:
+                        paginas_por_nome.setdefault(chave_nome, []).append((pdf_path, idx, nome_extraido, texto))
+                paginas.append((pdf_path, idx, texto))
         except Exception as exc:
             erros.append(f"{pdf_path.name}: {exc}")
 
+    chaves_candidatas = list(paginas_por_nome.keys())
+    usadas = set()
+    match = {}
+
+    for i, nome in enumerate(nomes_originais):
+        chave_nome = " ".join(tokens_nome(nome))
+        candidatos_exatos = paginas_por_nome.get(chave_nome, [])
+        for pdf_path, idx, nome_pag, texto in candidatos_exatos:
+            chave_pagina = (str(pdf_path), idx)
+            if chave_pagina in usadas:
+                continue
+            match[i] = (100.0, pdf_path, idx, nome_pag, texto)
+            usadas.add(chave_pagina)
+            break
+
+    if chaves_candidatas:
+        for i, nome in enumerate(nomes_originais):
+            if i in match:
+                continue
+
+            melhor_chave = ""
+            melhor_score = 0.0
+            for chave_candidata in chaves_candidatas:
+                score = score_nome_cache(nome, chave_candidata)
+                if score > melhor_score:
+                    melhor_score = score
+                    melhor_chave = chave_candidata
+
+            if not melhor_chave or melhor_score < 68:
+                continue
+
+            for pdf_path, idx, nome_pag, texto in paginas_por_nome.get(melhor_chave, []):
+                chave_pagina = (str(pdf_path), idx)
+                if chave_pagina in usadas:
+                    continue
+                match[i] = (melhor_score, pdf_path, idx, nome_pag, texto)
+                usadas.add(chave_pagina)
+                break
+
     candidatos = []
     for i, nome in enumerate(nomes_originais):
+        if i in match:
+            continue
         for pdf_path, idx, texto in paginas:
-            score = score_nome_em_texto(nome, texto)
+            score = score_nome_cache(nome, texto)
             if score > 0:
                 candidatos.append((score, i, pdf_path, idx, texto))
 
     candidatos.sort(key=lambda x: (-x[0], x[1], x[2].name, x[3]))
-    usados = set()
-    match = {}
     for score, i, pdf_path, idx, texto in candidatos:
         chave = (str(pdf_path), idx)
-        if i in match or chave in usados:
+        if i in match or chave in usadas:
             continue
         match[i] = (score, pdf_path, idx, texto)
-        usados.add(chave)
+        usadas.add(chave)
 
     for i, nome in enumerate(nomes_originais):
         if i in match:
@@ -470,7 +720,7 @@ def extrair_paginas_por_nomes_texto(arquivos_pdf: list[Path], nomes: list[str], 
         melhor = None
         melhor_score = 0.0
         for pdf_path, idx, texto in paginas:
-            score = score_nome_em_texto(nome, texto)
+            score = score_nome_cache(nome, texto)
             if score > melhor_score:
                 melhor = (score, pdf_path, idx, texto)
                 melhor_score = score
@@ -791,24 +1041,28 @@ def unificar():
     cutoff = float(request.form.get("similaridade", MIN_SIMILARIDADE_PADRAO))
     cutoff = max(0.5, min(cutoff, 1.0))
 
-    job_id = uuid.uuid4().hex
-    pasta_job = WORK_DIR / job_id
+    job_id = request.form.get("job_id") or uuid.uuid4().hex
+    pasta_job = caminho_job(job_id)
     pasta_upload = pasta_job / "entrada"
+    usar_estagio = bool(request.form.get("job_id"))
 
-    if pasta_job.exists():
+    if pasta_job.exists() and not usar_estagio:
         shutil.rmtree(pasta_job)
 
-    salvos_holerites = salvar_grupo_upload(
-        request.files,
-        ["holerites_pasta", "holerites_pdf"],
-        pasta_upload / "holerites",
-    )
-    salvos_comprovantes = salvar_grupo_upload(
-        request.files,
-        ["comprovantes_pasta", "comprovantes_pdf"],
-        pasta_upload / "comprovantes",
-    )
-    salvos = salvos_holerites + salvos_comprovantes
+    if usar_estagio:
+        salvos = listar_pdfs_estagiados(job_id)
+    else:
+        salvos_holerites = salvar_grupo_upload(
+            request.files,
+            ["holerites_pasta", "holerites_pdf"],
+            pasta_upload / "holerites",
+        )
+        salvos_comprovantes = salvar_grupo_upload(
+            request.files,
+            ["comprovantes_pasta", "comprovantes_pdf"],
+            pasta_upload / "comprovantes",
+        )
+        salvos = salvos_holerites + salvos_comprovantes
 
     if not salvos:
         return render_template("index.html", active_tab="unificar", erro="Envie ao menos um PDF.", similaridade=cutoff)
@@ -819,12 +1073,16 @@ def unificar():
 
 @app.post("/extrair-nomes")
 def extrair_nomes():
-    job_id = uuid.uuid4().hex
-    pasta_job = WORK_DIR / job_id
+    job_id = request.form.get("job_id") or uuid.uuid4().hex
+    pasta_job = caminho_job(job_id)
     pasta_upload = pasta_job / "entrada"
     pasta_saida = pasta_job / "extraidos"
+    usar_estagio = bool(request.form.get("job_id"))
 
-    arquivos = salvar_uploads(request.files.getlist("comprovantes_pdf"), pasta_upload)
+    if pasta_job.exists() and not usar_estagio:
+        shutil.rmtree(pasta_job)
+
+    arquivos = listar_pdfs_estagiados(job_id) if usar_estagio else salvar_uploads(request.files.getlist("comprovantes_pdf"), pasta_upload)
     nomes = [linha.strip() for linha in request.form.get("nomes", "").splitlines() if linha.strip()]
 
     if not arquivos:
@@ -850,14 +1108,15 @@ def separar_cartao_ponto():
     nomes_input = request.form.get("nomes", "")
     nomes = ler_nomes_lista(nomes_input)
 
-    job_id = uuid.uuid4().hex
-    pasta_job = WORK_DIR / job_id
+    job_id = request.form.get("job_id") or uuid.uuid4().hex
+    pasta_job = caminho_job(job_id)
     pasta_upload = pasta_job / "entrada"
+    usar_estagio = bool(request.form.get("job_id"))
 
-    if pasta_job.exists():
+    if pasta_job.exists() and not usar_estagio:
         shutil.rmtree(pasta_job)
 
-    arquivos = salvar_uploads(request.files.getlist("cartao_ponto_pdf"), pasta_upload)
+    arquivos = listar_pdfs_estagiados(job_id) if usar_estagio else salvar_uploads(request.files.getlist("cartao_ponto_pdf"), pasta_upload)
 
     if not arquivos:
         return render_template(
@@ -875,7 +1134,9 @@ def separar_cartao_ponto():
         )
 
     pasta_saida = pasta_job / "cartao_ponto"
-    resultado = extrair_paginas_por_nomes_texto(arquivos, nomes, pasta_saida)
+    if pasta_saida.exists():
+        shutil.rmtree(pasta_saida)
+    resultado = extrair_pdfs_cartao_ponto_por_nome(arquivos, nomes, pasta_saida)
     zip_path = pasta_job / "cartao_ponto_separado.zip"
     zipar_pasta(pasta_saida, zip_path)
 
@@ -884,6 +1145,7 @@ def separar_cartao_ponto():
         "separados": len(resultado["extraidos"]),
         "faltantes": len(resultado["faltantes"]),
         "faltantes_nomes": resultado["faltantes"],
+        "ambiguos": resultado["ambiguos"],
         "erros": len(resultado["erros"]),
     }
 
@@ -902,14 +1164,15 @@ def separar_folha():
     arquivo = request.files.get("folha_pdf")
     modo = request.form.get("mode", "nomes-cbo")
 
-    job_id = uuid.uuid4().hex
-    pasta_job = WORK_DIR / job_id
+    job_id = request.form.get("job_id") or uuid.uuid4().hex
+    pasta_job = caminho_job(job_id)
     pasta_upload = pasta_job / "entrada"
+    usar_estagio = bool(request.form.get("job_id"))
 
-    if pasta_job.exists():
+    if pasta_job.exists() and not usar_estagio:
         shutil.rmtree(pasta_job)
 
-    arquivos = salvar_uploads([arquivo] if arquivo else [], pasta_upload)
+    arquivos = listar_pdfs_estagiados(job_id) if usar_estagio else salvar_uploads([arquivo] if arquivo else [], pasta_upload)
     if not arquivos:
         return render_template("index.html", active_tab="folha", erro_folha="Selecione um PDF da folha.", mode_folha=modo)
 
@@ -976,29 +1239,36 @@ def comparar_competencias():
     arquivo_anterior = request.files.get("competencia_anterior")
     arquivo_atual = request.files.get("competencia_atual")
 
-    job_id = uuid.uuid4().hex
-    pasta_job = WORK_DIR / job_id
+    job_id = request.form.get("job_id") or uuid.uuid4().hex
+    pasta_job = caminho_job(job_id)
     pasta_upload = pasta_job / "entrada"
+    usar_estagio = bool(request.form.get("job_id"))
 
-    if pasta_job.exists():
+    if pasta_job.exists() and not usar_estagio:
         shutil.rmtree(pasta_job)
 
-    if not arquivo_anterior or not arquivo_anterior.filename:
-        return render_template(
-            "index.html",
-            active_tab="comparar-competencias",
-            erro_comparacao="Selecione o PDF da competencia anterior.",
-        )
+    if usar_estagio:
+        arquivos_anterior = listar_pdfs_estagiados(job_id, "competencia_anterior")
+        arquivos_atual = listar_pdfs_estagiados(job_id, "competencia_atual")
+    else:
+        if not arquivo_anterior or not arquivo_anterior.filename:
+            return render_template(
+                "index.html",
+                active_tab="comparar-competencias",
+                erro_comparacao="Selecione o PDF da competencia anterior.",
+            )
 
-    if not arquivo_atual or not arquivo_atual.filename:
-        return render_template(
-            "index.html",
-            active_tab="comparar-competencias",
-            erro_comparacao="Selecione o PDF da competencia atual.",
-        )
+        if not arquivo_atual or not arquivo_atual.filename:
+            return render_template(
+                "index.html",
+                active_tab="comparar-competencias",
+                erro_comparacao="Selecione o PDF da competencia atual.",
+            )
 
-    arquivos = salvar_uploads([arquivo_anterior, arquivo_atual], pasta_upload)
-    if len(arquivos) < 2:
+        arquivos_anterior = salvar_uploads([arquivo_anterior], pasta_upload / "competencia_anterior")
+        arquivos_atual = salvar_uploads([arquivo_atual], pasta_upload / "competencia_atual")
+
+    if not arquivos_anterior or not arquivos_atual:
         return render_template(
             "index.html",
             active_tab="comparar-competencias",
@@ -1006,8 +1276,8 @@ def comparar_competencias():
         )
 
     try:
-        anterior_bytes = arquivos[0].read_bytes()
-        atual_bytes = arquivos[1].read_bytes()
+        anterior_bytes = arquivos_anterior[0].read_bytes()
+        atual_bytes = arquivos_atual[0].read_bytes()
         colaboradores_anterior, origem_anterior = extrair_colaboradores_da_folha(anterior_bytes)
         colaboradores_atual, origem_atual = extrair_colaboradores_da_folha(atual_bytes)
     except RuntimeError as exc:

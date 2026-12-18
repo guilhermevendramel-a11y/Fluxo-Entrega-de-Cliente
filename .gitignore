@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Arquivos temporários e uploads gerados pela aplicação
+uploads/
+**/uploads/
+**/tmp/
+**/saida/
+**/outputs/

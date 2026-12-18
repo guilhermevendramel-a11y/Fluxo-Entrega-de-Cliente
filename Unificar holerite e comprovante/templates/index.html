@@ -28,7 +28,7 @@
           {% endif %}
         </div>
 
-        <form class="upload-box" action="{{ url_for('unificar') }}" method="post" enctype="multipart/form-data">
+        <form class="upload-box" data-batch-upload="1" action="{{ url_for('unificar') }}" method="post" enctype="multipart/form-data">
           <div class="document-groups">
             <section class="document-group">
               <h2>Holerite</h2>
@@ -173,7 +173,7 @@
     {% if active_tab == 'extrair' %}
       <section class="panel">
         <div class="header"><h1>Extrair paginas por nomes</h1></div>
-        <form class="upload-box" action="{{ url_for('extrair_nomes') }}" method="post" enctype="multipart/form-data">
+        <form class="upload-box" data-batch-upload="1" action="{{ url_for('extrair_nomes') }}" method="post" enctype="multipart/form-data">
           <label class="field-label">PDFs de comprovantes
             <input type="file" name="comprovantes_pdf" accept="application/pdf,.pdf" multiple required>
           </label>
@@ -213,17 +213,17 @@
           <div>
             <p class="eyebrow">Separacao de PDFs</p>
             <h1>Separar cartao ponto</h1>
-            <p class="subtitle">Envie o PDF, informe os nomes e baixe apenas as paginas separadas em ZIP.</p>
+            <p class="subtitle">Informe os nomes e baixe em ZIP somente os PDFs que correspondem aos nomes dos arquivos.</p>
           </div>
           {% if tem_zip_cartao_ponto %}
             <a class="download" href="{{ url_for('download', job_id=job_id_cartao_ponto, tipo='cartao-ponto') }}">Baixar ZIP</a>
           {% endif %}
         </div>
 
-        <form class="upload-box" action="{{ url_for('separar_cartao_ponto') }}" method="post" enctype="multipart/form-data">
+        <form class="upload-box" data-batch-upload="1" action="{{ url_for('separar_cartao_ponto') }}" method="post" enctype="multipart/form-data">
           <label class="drop-area">
             <span class="drop-title">Upload de PDF</span>
-            <span class="drop-copy">Selecione um ou mais PDFs do cartao ponto para separar as paginas correspondentes.</span>
+            <span class="drop-copy">Selecione os PDFs de cartao ponto. O nome do arquivo deve corresponder ao nome informado.</span>
             <span class="file-status">Nenhum arquivo selecionado</span>
             <input type="file" name="cartao_ponto_pdf" accept="application/pdf,.pdf" multiple required>
           </label>
@@ -247,7 +247,7 @@
             </div>
             <div class="metric">
               <span>{{ resultado_cartao_ponto.separados }}</span>
-              <p>paginas separadas</p>
+              <p>PDFs extraidos</p>
             </div>
             <div class="metric warning">
               <span>{{ resultado_cartao_ponto.faltantes }}</span>
@@ -265,6 +265,17 @@
               <ul>
                 {% for nome in resultado_cartao_ponto.faltantes_nomes %}
                   <li>{{ nome }}</li>
+                {% endfor %}
+              </ul>
+            </section>
+          {% endif %}
+
+          {% if resultado_cartao_ponto.ambiguos %}
+            <section class="table-wrap no-min-width">
+              <h2>Mais de um PDF encontrado para estes nomes</h2>
+              <ul>
+                {% for item in resultado_cartao_ponto.ambiguos %}
+                  <li><strong>{{ item.nome }}</strong>: {{ item.arquivos|join(', ') }}</li>
                 {% endfor %}
               </ul>
             </section>
@@ -348,7 +359,7 @@
           </div>
         </div>
 
-        <form class="upload-box" action="{{ url_for('comparar_competencias') }}" method="post" enctype="multipart/form-data">
+        <form class="upload-box" data-batch-upload="1" action="{{ url_for('comparar_competencias') }}" method="post" enctype="multipart/form-data">
           <div class="document-groups">
             <section class="document-group">
               <h2>Competência anterior</h2>
@@ -473,6 +484,91 @@
       return `${pdfs.length} PDFs selecionados`;
     };
 
+    const MAX_BATCH_FILES = 20;
+    const MAX_BATCH_BYTES = 50 * 1024 * 1024;
+
+    const splitIntoBatches = (files) => {
+      const batches = [];
+      let current = [];
+      let currentBytes = 0;
+
+      files.forEach((file) => {
+        const exceedsCount = current.length >= MAX_BATCH_FILES;
+        const exceedsSize = current.length > 0 && currentBytes + file.size > MAX_BATCH_BYTES;
+        if (exceedsCount || exceedsSize) {
+          batches.push(current);
+          current = [];
+          currentBytes = 0;
+        }
+        current.push(file);
+        currentBytes += file.size;
+      });
+
+      if (current.length > 0) {
+        batches.push(current);
+      }
+
+      return batches;
+    };
+
+    const buildHiddenForm = (form, jobId) => {
+      const hidden = document.createElement('form');
+      hidden.method = 'post';
+      hidden.action = form.action;
+      hidden.enctype = 'multipart/form-data';
+
+      Array.from(form.elements).forEach((element) => {
+        if (!element.name || element.disabled) return;
+        if (element.type === 'file' || element.type === 'submit' || element.tagName === 'BUTTON') return;
+        if ((element.type === 'checkbox' || element.type === 'radio') && !element.checked) return;
+
+        const input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = element.name;
+        input.value = element.value;
+        hidden.appendChild(input);
+      });
+
+      const jobField = document.createElement('input');
+      jobField.type = 'hidden';
+      jobField.name = 'job_id';
+      jobField.value = jobId;
+      hidden.appendChild(jobField);
+
+      document.body.appendChild(hidden);
+      return hidden;
+    };
+
+    const uploadInBatches = async (form) => {
+      const jobId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `job_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+      const fileInputs = Array.from(form.querySelectorAll('input[type="file"]'));
+
+      for (const input of fileInputs) {
+        const files = Array.from(input.files || []).filter((file) => file.name.toLowerCase().endsWith('.pdf'));
+        if (!files.length) continue;
+
+        const batches = splitIntoBatches(files);
+        for (const batch of batches) {
+          const payload = new FormData();
+          batch.forEach((file) => {
+            payload.append(input.name, file, file.webkitRelativePath || file.name);
+          });
+
+          const response = await fetch(`/staging/${encodeURIComponent(jobId)}/${encodeURIComponent(input.name)}`, {
+            method: 'POST',
+            body: payload,
+          });
+
+          if (!response.ok) {
+            throw new Error(`Falha ao enviar o lote de arquivos de ${input.name}.`);
+          }
+        }
+      }
+
+      const hiddenForm = buildHiddenForm(form, jobId);
+      hiddenForm.submit();
+    };
+
     document.querySelectorAll('.drop-area').forEach((area) => {
       const input = area.querySelector('input[type="file"]');
       const status = area.querySelector('.file-status');
@@ -481,6 +577,37 @@
       input.addEventListener('change', () => {
         status.textContent = formatFileStatus(input.files);
         area.classList.toggle('has-files', input.files.length > 0);
+      });
+    });
+
+    document.querySelectorAll('form[data-batch-upload="1"]').forEach((form) => {
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+
+        const fileInputs = Array.from(form.querySelectorAll('input[type="file"]'));
+        const hasFiles = fileInputs.some((input) => input.files && input.files.length > 0);
+        if (!hasFiles) {
+          form.submit();
+          return;
+        }
+
+        const submitButton = form.querySelector('button[type="submit"]');
+        const originalText = submitButton ? submitButton.textContent : '';
+
+        if (submitButton) {
+          submitButton.disabled = true;
+          submitButton.textContent = 'Enviando em lotes...';
+        }
+
+        try {
+          await uploadInBatches(form);
+        } catch (error) {
+          alert(error && error.message ? error.message : 'Falha ao enviar os arquivos.');
+          if (submitButton) {
+            submitButton.disabled = false;
+            submitButton.textContent = originalText;
+          }
+        }
       });
     });
 
